@@ -35,7 +35,93 @@ public static class InteractionCheck {
         RenderTexture.ReleaseTemporary(rt);Object.Destroy(image);
         skin.enabled=true;clone.SetActive(false);Object.Destroy(clone);Object.Destroy(mesh);
     }
+    public static void TestCarryMotion(){
+        TestHandClearance();
+        Check(ScoutPryBar.DragPressure(0,0)==0&&ScoutPryBar.DragPressure(0,8)==0,"click or drag up applies no load");
+        float half=ScoutPryBar.DragPressure(ScoutPryBar.DragPressure(0,-4),-7);
+        Check(Mathf.Abs(half-.5f)<.001f&&ScoutPryBar.DragPressure(half,11)==0,"relative stroke and release");
+        Check(ScoutPryBar.DragPressure(1,-8)==1&&ScoutPryBar.DragPressure(1,1)<1,"no overtravel at full pressure");
+        var drag=ScoutHands.HandDrag(ScoutHands.HandDrag(Vector2.zero,new Vector2(3,5)),new Vector2(6,-5));
+        Check(Vector2.Distance(drag,Vector2.right*.5f)<.001f,"locked cursor sums hand travel");
+        Check(ScoutHands.HandDrag(drag,Vector2.left*9).sqrMagnitude<.0001f,"hand drag can reverse");
+        Check(ScoutHands.HandDrag(drag,new Vector2(60,50)).magnitude<=1.001f,"bounded diagonal hand travel");
+        float near=ScoutPryBar.Output(.11f,0,0,1,out float hand);
+        float far=ScoutPryBar.Output(.24f,0,0,1,out _);
+        Check(near>far&&far>0&&hand<=92&&near<=360,"lever force and hand limit");
+        Check(ScoutPryBar.Stroke(.11f)<ScoutPryBar.Stroke(.24f),"leverage trades height for force");
+        Check(ScoutPryBar.Output(.07f,0,0,1,out _)==0&&ScoutPryBar.Output(.29f,0,0,1,out _)==0,"invalid pivot");
+        Check(ScoutPryBar.Output(.15f,0,0,0,out _)==0&&ScoutPryBar.Output(.15f,0,.5f,1,out _)==0,"no passive assist or launch");
+        Check(ScoutPryBar.Output(.15f,.025f,0,.2f,out _)==0&&ScoutPryBar.Output(.15f,.1f,0,1,out _)==0,"limited stroke");
+        Check(ScoutPryBar.Output(.15f,0,0,.15f,out _)<ScoutPryBar.Output(.15f,0,0,.4f,out _),"partial strokes");
+        Check(DoorGrip.Effort(0,0,10)==0&&DoorGrip.Effort(0,1,10)<0,"door braking");
+        Check(DoorGrip.Effort(-1,0,10)==-DoorGrip.Effort(1,0,10),"bidirectional door");
+        Check(DoorGrip.Effort(1,-2,40)<=ScoutContact.PushStrength,"door force cap");
+        Check(DoorGrip.Effort(-1,-2,40)>0,"brake fast moving door");
+        Check(CarryMotion.SingleHand(.65f,.42f,false,2,.46f),"single hand ball");
+        Check(!CarryMotion.SingleHand(.65f,.42f,true,2,.46f),"supporting cargo needs two hands");
+        Check(!CarryMotion.SingleHand(2.1f,.2f,false,2,.46f),"heavy small prop");
+        Check(!CarryMotion.SingleHand(1,.5f,false,2,.46f),"oversize light prop");
+        float lastSpeed=3,lastTurn=700,lastStep=1;
+        foreach(float kg in new[]{.65f,6,10,14}){
+            float burden=CarryMotion.Burden(kg,14),speed=CarryMotion.Speed(kg,.045f);
+            float turn=CarryMotion.TurnSpeed(burden);
+            var motion=new CarryMotion();
+            float first=motion.Step(Vector3.right,speed,burden,.02f).x;
+            Check(speed<lastSpeed&&turn<lastTurn&&first<lastStep,"progressive burden");
+            lastSpeed=speed;lastTurn=turn;lastStep=first;
+            float reference=0;
+            foreach(int hz in new[]{30,50,60,120}){
+                motion=default;
+                float dt=1f/hz,travel=0,stop=0;
+                for(int i=0;i<hz;i++)travel+=motion.Step(Vector3.forward+Vector3.right,speed,burden,dt).magnitude;
+                Check(travel<speed&&travel>.8f*speed,"diagonal acceleration");
+                if(reference>0)Check(Mathf.Abs(travel-reference)<.001f,"frame rate independence");
+                reference=travel;
+                for(int i=0;i<hz;i++)stop+=motion.Step(Vector3.zero,speed,burden,dt).magnitude;
+                Check(stop>0&&stop<.11f&&motion.Step(Vector3.zero,speed,burden,dt)==Vector3.zero,"short stop");
+            }
+            motion=default;
+            for(int i=0;i<25;i++)motion.Step(Vector3.forward,speed,burden,.02f);
+            var change=motion.Step(Vector3.right,speed,burden,.02f);
+            Check(change.z>0&&change.x>0&&change.magnitude<=speed*.02f,"no instant turn");
+        }
+    }
+    static void TestHandClearance(){
+        var pose=Quaternion.identity;
+        var root=Vector3.zero;
+        var start=CarryMotion.HandOffset;
+        // A radius .21 ball cannot remain .41 ahead of a player .46 from a door.
+        bool Door(Vector3 a,Vector3 b)=>b.z+.21f<.46f;
+        Check(!Door(start,start),"fixed grip hits closed door");
+        Check(CarryMotion.TryHandTarget(start,root,pose,Door,out var side)&&side.x>.4f&&side.z<.1f,"avoid door while carrying");
+        Check(CarryMotion.TryHandTarget(side,root,pose,(a,b)=>true,out var normal)&&normal==start,"recover grip");
+        // Solid ledge is on the right. Test a descent fast enough to catch its
+        // lip with the previous hand target. Include ball radius in the bounds.
+        bool Ledge(Vector3 a,Vector3 b){
+            for(int i=0;i<=24;i++){
+                var p=Vector3.Lerp(a,b,i/24f);
+                if(p.x>.05f&&p.y<=1.6f)return false;
+            }
+            return true;
+        }
+        var high=start+Vector3.up*.46f;
+        Check(!Ledge(high,start),"fixed grip catches lip");
+        Check(CarryMotion.TryHandTarget(high,root,pose,Ledge,out var folded)&&folded.x<=.05f,"clear lip before falling");
+        foreach(int hz in new[]{30,50,60,120}){
+            var ball=start+Vector3.up*2;
+            for(int i=1;i<=hz;i++){
+                root=Vector3.up*(2-2f*i/hz);
+                Check(CarryMotion.TryHandTarget(ball,root,pose,Ledge,out var next),"follow descent");
+                Check(Ledge(next,next)&&Mathf.Abs(next.y-root.y-start.y)<.001f,"no stuck ball");
+                ball=next;
+            }
+            root=Vector3.left*.5f;
+            Check(CarryMotion.TryHandTarget(ball,root,pose,Ledge,out var after)&&after==root+start,"walk away with ball");
+        }
+        Check(!CarryMotion.TryHandTarget(high,root,pose,(a,b)=>false,out var trapped)&&trapped==high,"never cross a sealed barrier");
+    }
     public static void Test(ScoutPose pose){
+        TestCarryMotion();
         var player=pose.transform;
         var cc=pose.GetComponent<CharacterController>();
         var motion=pose.GetComponent<ScoutMotion>();
@@ -188,9 +274,12 @@ public static class InteractionCheck {
         Step(Vector3.zero,60);Check(act.State==ScoutInteraction.Mode.Carry,"cargo lift");
         // Walk a lateral route under load, then face the cart from the handle end.
         player.rotation=Quaternion.LookRotation(Vector3.right);
-        Step(Vector3.right,62);
+        Check(!act.OneHanded,"crate needs both hands");
+        // Aim at the cart rather than assume a fixed number of frames at the old speed.
+        for(int k=0;k<90&&player.position.x<cart.position.x-.06f;k++)Step(Vector3.right,1);
+        Step(Vector3.zero,4);
         player.rotation=Quaternion.identity;
-        Step(Vector3.forward,3);
+        Step(Vector3.forward,5);
         Step(Vector3.zero,3);
         Check(Mathf.Abs(player.position.x-2)<.08f,"walk while carrying");
         Debug.Log("TRIAL walked to "+player.position+" cargo "+crate.position);
@@ -443,9 +532,23 @@ public static class InteractionCheck {
         Place(new Vector3(-26,.03f,3.25f));
         foreach(int dir in new[]{1,-1}){
             Check(ladder.Mount(cc),"mount "+dir);
-            for(int k=0;k<240&&ladder.Active;k++){rig.Reset();ladder.Step(cc,rig,dir,.02f);Settle(1);}
+            int steps=0;
+            for(;steps<240&&ladder.Active;steps++){
+                rig.Reset();ladder.Step(cc,rig,locomotion,dir,.02f);Settle(1);
+            }
             Debug.Log("FREIGHT ladder "+player.position);
-            Check(!ladder.Active&&(dir>0?player.position.y>3&&player.position.z>4:player.position.y<.12f),"ladder "+dir);
+            Check(!ladder.Active&&steps<=195,"ladder travel time "+dir);
+            if(dir>0){
+                Check(cc.isGrounded&&Mathf.Abs(player.position.y-3)<.05f&&Mathf.Abs(player.position.z-4.48f)<.03f,"ladder grounded landing");
+                var head=rig[4].position;
+                rig.Reset();locomotion.Play(rig,!cc.isGrounded,false,0,.02f);
+                Check(Vector3.Distance(head,rig[4].position)<.025f,"ladder to idle continuity");
+                foreach(bool sprint in new[]{false,true}){
+                    rig.Reset();locomotion.BlendLadderExit(rig,1);
+                    rig.Reset();locomotion.Play(rig,false,sprint,.14f,.02f);
+                    Check(Vector3.Distance(head,rig[4].position)<.025f,"ladder to "+(sprint?"run":"walk"));
+                }
+            }else Check(player.position.y<.12f,"ladder bottom");
         }
         var stairs=GameObject.Find("Stair cargo").GetComponent<Rigidbody>();
         Place(stairs.position+Vector3.back*1.02f);act.Cycle(Vector3.forward);Step(Vector3.zero,18);act.Cycle(Vector3.forward);
@@ -473,7 +576,90 @@ public static class InteractionCheck {
         Debug.Log("FREIGHT after roll "+small.position+" player "+player.position+" vel "+small.velocity);
         Check(Mathf.Abs(player.position.x-footStart.x)<.28f&&player.position.y<.1f,"roll off");
         BallSetup.Test();
+        TestPackAndLever(player,act,motion,cc,rig);
         Debug.Log("INTERACTION PASS");
+    }
+    static void TestPackAndLever(Transform player,ScoutInteraction act,ScoutMotion motion,CharacterController cc,ScoutRig rig){
+        // Isolated temporary deck. Do not change the authored Depot scene.
+        var origin=Vector3.up*35;
+        var deck=GameObject.CreatePrimitive(PrimitiveType.Cube);
+        deck.transform.position=origin-Vector3.up*.1f;deck.transform.localScale=new Vector3(8,.2f,8);
+        cc.enabled=false;player.SetPositionAndRotation(origin+Vector3.up*.03f,Quaternion.identity);cc.enabled=true;
+        var ball=GameObject.CreatePrimitive(PrimitiveType.Sphere);
+        ball.transform.localScale=Vector3.one*.42f;
+        ball.transform.position=origin+new Vector3(0,.21f,.74f);
+        var item=ball.AddComponent<Rigidbody>();item.mass=.65f;
+        Physics.SyncTransforms();cc.Move(Vector3.down*.08f);
+        act.Cycle(Vector3.forward);act.Cycle(Vector3.forward);
+        for(int i=0;i<65;i++){rig.Reset();act.Animate(rig,0,.02f);Physics.Simulate(.02f);}
+        var pack=motion.Pack;
+        Check(act.OneHanded&&!act.Lifting,"inventory pickup");
+        Check(!pack.Transfer(0,act,player.forward)&&pack.Transfer(1,act,player.forward),"reserve slot and store");
+        Check(!act.Busy&&!ball.activeSelf&&pack.Item(1)==item&&Mathf.Abs(pack.Mass-.65f)<.001f,"same item in bag");
+        Check(!pack.Transfer(2,act,player.forward),"no duplicate");
+        var block=GameObject.CreatePrimitive(PrimitiveType.Cube);
+        block.transform.position=origin+new Vector3(0,1,.55f);block.transform.localScale=new Vector3(1,2,.08f);
+        Physics.SyncTransforms();
+        Check(!pack.Transfer(1,act,player.forward)&&pack.Item(1)==item,"wall prevents deployment");
+        block.SetActive(false);
+        Check(pack.Transfer(1,act,player.forward)&&ball.activeSelf&&!item.isKinematic&&!pack.Item(1),"return same live prop");
+        ball.SetActive(false);
+        var crate=GameObject.CreatePrimitive(PrimitiveType.Cube);
+        crate.transform.localScale=Vector3.one*.72f;
+        crate.transform.position=origin+new Vector3(0,.36f,1.56f);
+        var rb=crate.AddComponent<Rigidbody>();rb.mass=12;
+        Physics.SyncTransforms();
+        for(int i=0;i<12;i++)Physics.Simulate(.02f);
+        cc.Move(Vector3.down*.04f);
+        var hands=player.GetComponent<ScoutHands>();
+        bool firstPerson=motion.FirstPerson;
+        hands.EquipBar(true);
+        var bar=hands.Bar;
+        Check(hands.BarEquipped&&!hands.Active&&motion.FirstPerson==firstPerson&&bar.Stage==0,"equip without entering X");
+        bar.Hold(rig);
+        hands.Enter();
+        Check(hands.Active&&hands.BarEquipped&&bar.Stage==0,"enter X with tool in hand");
+        var camera=motion.follow.transform;
+        var savedPosition=camera.position;
+        var savedRotation=camera.rotation;
+        Ray Aim(float y,float z){
+            var eye=origin+Vector3.up*1.55f;
+            var target=origin+new Vector3(0,y,z);
+            camera.SetPositionAndRotation(eye,Quaternion.LookRotation(target-eye));
+            var ray=hands.AimRay;
+            Check(Vector3.Cross(target-ray.origin,ray.direction).magnitude<.001f,"crosshair follows camera");
+            return ray;
+        }
+        Check(!bar.PointerDown(Aim(.5f,1.2f)),"reject middle of crate");
+        Check(bar.PointerDown(Aim(.07f,1.2f))&&bar.Stage==1,"select lower edge");
+        hands.Stop();
+        var farAim=Aim(0,.6f);
+        Check(!bar.PointerDown(farAim),"reject distant support");
+        bar.Tick(farAim,false,true,-20);bar.Step();
+        Check(bar.Stage==1&&bar.LiftForce==0,"invalid support cannot start a stroke");
+        var heelAim=Aim(0,1.08f);
+        bar.Tick(heelAim,false,false,0);
+        Check(bar.Stage==1&&bar.AimReady,"crosshair preview uses the support ray");
+        bar.Tick(heelAim,true,true,-10);
+        bar.Step();Check(bar.Stage==2&&bar.LiftForce==0,"no automatic lift");
+        bar.Tick(heelAim,false,true,-14.3f);
+        var edge=crate.transform.InverseTransformPoint(origin+Vector3.forward*1.224f);
+        float lift=0;
+        for(int i=0;i<25;i++){
+            bar.Step();
+            if(i==0)Check(bar.LiftForce>0,"heel press starts dragging without another click");
+            Physics.Simulate(.02f);
+            lift=Mathf.Max(lift,crate.transform.TransformPoint(edge).y-origin.y);
+        }
+        Check(lift>.01f&&lift<.17f,"limited edge lift");
+        bar.Tick(heelAim,false,false,-20);bar.Tick(heelAim,false,true,-20);bar.Step();
+        Check(bar.LiftForce==0&&bar.HandForce==0,"release ends drag");
+        hands.Exit();
+        camera.SetPositionAndRotation(savedPosition,savedRotation);
+        Check(!hands.Active&&hands.BarEquipped&&bar.Stage==0,"exit X with tool still in hand");
+        hands.EquipBar(false);Check(!hands.BarEquipped&&!hands.Active,"stow outside X");
+        foreach(var g in new[]{deck,ball,block,crate})Object.Destroy(g);
+        Debug.Log("BACKPACK AND PRY BAR PASS");
     }
 }
 

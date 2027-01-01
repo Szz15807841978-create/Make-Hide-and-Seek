@@ -1,12 +1,17 @@
 using UnityEngine;
+using UnityEngine.Rendering;
 
 public class ScoutMotion : MonoBehaviour {
     internal static readonly System.Collections.Generic.HashSet<ScoutMotion> Riders=new System.Collections.Generic.HashSet<ScoutMotion>();
     [Min(1)] public float playerMass=55;
-    public float StandingMass=>playerMass+(action&&action.State==ScoutInteraction.Mode.Carry?action.TotalMass:0);
+    public readonly ScoutBackpack Pack=new ScoutBackpack();
+    public float StandingMass=>playerMass+Pack.Mass+(action&&action.State==ScoutInteraction.Mode.Carry?action.TotalMass:0);
     readonly SupportedLoad balance=new SupportedLoad();
     int visibleSupports;
-    void OnEnable(){Riders.Add(this);}
+    void OnEnable(){
+        Riders.Add(this);
+        if(skin)ViewMesh();
+    }
     public bool WeightOn(Rigidbody target,out Vector3 foot){
         foot=transform.position;
         return motor&&motor.enabled&&!climb.Active&&!pose.Active&&motor.isGrounded&&
@@ -27,7 +32,10 @@ public class ScoutMotion : MonoBehaviour {
             // Prevent sustained controller weight from creating a new impact every tick.
             float restingLimit=floor.mass*Mathf.Max(0,Physics.bounceThreshold*.7f+Mathf.Min(0,floor.velocity.y))/Time.fixedDeltaTime;
             floor.AddForce(Vector3.up*Mathf.Max(reaction.y,-restingLimit)+Vector3.ClampMagnitude(lateral,floor.mass*6f));
-        }else floor.AddForceAtPosition(Physics.gravity*StandingMass,point);
+        }else{
+            float supported=hands&&hands.BarEquipped?hands.Bar.HandForce:0;
+            floor.AddForceAtPosition(Physics.gravity*StandingMass+Vector3.up*supported,point);
+        }
         balance.Measure(floor);
         visibleSupports=balance.Supports.Count;
     }
@@ -49,13 +57,13 @@ public class ScoutMotion : MonoBehaviour {
     ScoutInteraction action;
     ScoutClimb climb;
     ScoutLocomotion locomotion;
-    SkinnedMeshRenderer skin;
+    SkinnedMeshRenderer skin,bodyShadow;
+    ShadowCastingMode originalCasting;
     Mesh original;
     Vector3 spawn;
     float phase,speed,vy,yaw,pitch=14,camDistance=4.1f;
     bool unlocked,wasFirst;
     ScoutHands hands;
-    float press=-1;
     readonly RaycastHit[] hits=new RaycastHit[48];
     void Start(){
         hands=GetComponent<ScoutHands>();
@@ -65,6 +73,7 @@ public class ScoutMotion : MonoBehaviour {
         action=GetComponent<ScoutInteraction>();climb=GetComponent<ScoutClimb>();
         skin=GetComponentInChildren<SkinnedMeshRenderer>();
         original=skin.sharedMesh;
+        originalCasting=skin.shadowCastingMode;
         Lock(true);
     }
     void Lock(bool on){
@@ -72,21 +81,81 @@ public class ScoutMotion : MonoBehaviour {
         Cursor.visible=!on;
     }
     void OnDisable(){
+        Pack.Close();
         Riders.Remove(this);
         Lock(false);
-        if(skin&&original)skin.sharedMesh=original;
-        if(hands)hands.Exit();
+        if(skin)SetFirstPersonBody(false);
+        if(hands){hands.Exit();hands.EquipBar(false);}
         if(action)action.Release(true);
+    }
+    void OnDestroy(){
+        if(bodyShadow)Destroy(bodyShadow.gameObject);
     }
     public void ToggleView(){
         FirstPerson=!FirstPerson;
         pitch=Mathf.Clamp(pitch,-60,70);
         ViewMesh();
     }
-    void ViewMesh(){skin.sharedMesh=FirstPerson&&!pose.Active&&firstPersonMesh?firstPersonMesh:original;}
-    bool inHands;
+    void ViewMesh(){SetFirstPersonBody(FirstPerson&&!pose.Active&&firstPersonMesh);}
+    void SetFirstPersonBody(bool first){
+        // The camera mesh omits the head. Cast one complete silhouette from
+        // the original mesh, driven by the same bones as the visible body.
+        bool castFullBody=first&&originalCasting!=ShadowCastingMode.Off;
+        if(castFullBody&&!bodyShadow){
+            var shadow=new GameObject("Scout | full body shadow"){layer=skin.gameObject.layer};
+            shadow.transform.SetParent(skin.transform,false);
+            bodyShadow=shadow.AddComponent<SkinnedMeshRenderer>();
+            bodyShadow.shadowCastingMode=ShadowCastingMode.ShadowsOnly;
+            bodyShadow.receiveShadows=false;
+            bodyShadow.renderingLayerMask=skin.renderingLayerMask;
+            bodyShadow.sharedMesh=original;
+            bodyShadow.sharedMaterials=skin.sharedMaterials;
+            bodyShadow.bones=skin.bones;
+            bodyShadow.rootBone=skin.rootBone;
+            bodyShadow.quality=skin.quality;
+            bodyShadow.localBounds=skin.localBounds;
+            bodyShadow.updateWhenOffscreen=true;
+        }
+        if(bodyShadow)bodyShadow.gameObject.SetActive(castFullBody);
+        skin.shadowCastingMode=first?ShadowCastingMode.Off:originalCasting;
+        skin.sharedMesh=first?firstPersonMesh:original;
+    }
+    bool inHands,tickHands;
     void RestoreView(){
         inHands=false;FirstPerson=wasFirst;ViewMesh();Lock(true);vy=speed=0;
+    }
+    void BeginHands(){
+        wasFirst=FirstPerson;FirstPerson=true;
+        if(locomotion.stance!=2)transform.rotation=Quaternion.Euler(0,yaw,0);
+        hands.Enter();inHands=true;ViewMesh();Lock(true);
+    }
+    bool PackInput(float dt){
+        bool tab=Input.GetKeyDown(KeyCode.Tab);
+        if(!Pack.Open){
+            if(!tab||unlocked||pose.Active||climb.Active||(ladder&&ladder.Active)||
+                !motor.isGrounded||(action.Busy&&(!action.OneHanded||action.Lifting||action.Charging)))return false;
+            if(hands.Active)hands.Clear();
+            Pack.Show();Lock(false);return true;
+        }
+        if(Input.GetKeyDown(KeyCode.R)||!motor.isGrounded||transform.position.y<-3){
+            Pack.Close();Lock(true);return false;
+        }
+        if(hands.Active)hands.Move(Vector3.zero,dt);
+        else{
+            MoveBody(Vector3.down*(2*dt),dt);
+            if(action.OneHanded){pose.Rig.Reset();action.Animate(pose.Rig,0,dt);}
+        }
+        int choice=Pack.Choice();
+        bool close=tab||Input.GetKeyDown(KeyCode.Escape)||choice==-2;
+        if(!close&&choice==0){
+            if(action.Busy)Pack.Notify("Put down or store the item before equipping a tool.");
+            else{hands.EquipBar(!hands.BarEquipped);close=true;}
+        }else if(!close&&choice>0){
+            if(hands.Active)Pack.Notify("Exit X mode to place items.");
+            else close=Pack.Transfer(choice,action,Quaternion.Euler(0,yaw,0)*Vector3.forward);
+        }
+        if(close){Pack.Close();Lock(true);}
+        return true;
     }
     float driveSpeed;
     Vector3 driveDirection;
@@ -121,7 +190,7 @@ public class ScoutMotion : MonoBehaviour {
     void OnControllerColliderHit(ControllerColliderHit hit){
         var body=hit.rigidbody;
         
-        if(riding||!body||body.isKinematic||hands.Active||action.State==ScoutInteraction.Mode.Grip)return;
+        if(riding||!body||body.isKinematic||hands.Active||action.Steering)return;
         if(!body.GetComponent<HingeJoint>()){
             if(hit.normal.y>.55f||body.GetComponent<Joint>())return;
             bool top=hit.normal.y<-.45f&&hit.moveDirection.y>0;
@@ -150,17 +219,20 @@ public class ScoutMotion : MonoBehaviour {
     }
     public RungLadder ladder;
     void Update(){
+        tickHands=false;
         FollowSupport();
         if(inHands&&!hands.Active)RestoreView();
         float dt=Mathf.Min(Time.deltaTime,.05f);
+        if(PackInput(dt))return;
         if(hands.Active){
-            if(Input.GetKeyDown(KeyCode.Escape)||Input.GetKeyDown(KeyCode.R)){
+            if(Input.GetKeyDown(KeyCode.Escape)||Input.GetKeyDown(KeyCode.X)||Input.GetKeyDown(KeyCode.R)){
                 hands.Exit();RestoreView();
                 if(!Input.GetKeyDown(KeyCode.R))return;
             }else{
-                bool looking=Input.GetKey(KeyCode.F);
-                Lock(looking);
-                if(looking){hands.Stop();Look();}
+                if(Application.isFocused){
+                    if(Cursor.lockState!=CursorLockMode.Locked)Lock(true);
+                    if(!Input.GetMouseButton(0)&&!Input.GetMouseButtonUp(0))Look();
+                }
                 if(motor.isGrounded&&(Input.GetKeyDown(KeyCode.LeftControl)||Input.GetKeyDown(KeyCode.RightControl)))locomotion.Change((locomotion.stance+1)%3);
                 else if(locomotion.Low&&Input.GetKeyDown(KeyCode.Space))locomotion.Change(0);
                 if(locomotion.stance!=2)transform.rotation=Quaternion.Euler(0,yaw,0);
@@ -170,12 +242,13 @@ public class ScoutMotion : MonoBehaviour {
                 }
                 var heading=Quaternion.Euler(0,yaw,0);
                 hands.Move(heading*new Vector3(Input.GetAxisRaw("Horizontal"),0,Input.GetAxisRaw("Vertical")),dt,heading);
-                if(hands.Active)hands.Tick(looking);else RestoreView();
+                if(hands.Active)tickHands=true;else RestoreView();
                 return;
             }
         }
         if(Input.GetKeyDown(KeyCode.R)||transform.position.y<-3){
-            if(ladder)ladder.Detach();press=-1;climb.Cancel();action.Release(true);
+            hands.EquipBar(false);
+            if(ladder)ladder.Detach();climb.Cancel();action.Release(true);
             if(pose.Active)pose.End(true);
             locomotion.Change(0,true);motor.enabled=false;transform.position=spawn;motor.enabled=true;
             vy=speed=yaw=0;pitch=14;unlocked=false;Lock(true);ViewMesh();
@@ -191,6 +264,7 @@ public class ScoutMotion : MonoBehaviour {
         if(Input.GetKeyDown(KeyCode.Escape)){
             if(ladder&&ladder.Active){ladder.Detach();vy=0;return;}
             if(climb.Active){climb.Cancel();return;}
+            if(action.GrippingDoor){action.LetGoDoor();return;}
             if(action.Busy){action.Release();return;}
             unlocked=true;Lock(false);return;
         }
@@ -210,11 +284,14 @@ public class ScoutMotion : MonoBehaviour {
         rig.Reset();
         if(ladder&&!action.Busy&&!locomotion.Low&&!climb.Active){
             if(!ladder.Active&&Input.GetKeyDown(KeyCode.E)&&ladder.Mount(motor)){
-                press=-1;support=null;yaw=ladder.transform.eulerAngles.y;
+                hands.EquipBar(false);
+                support=null;yaw=ladder.transform.eulerAngles.y;
             }
             if(ladder.Active){
                 if(Input.GetKeyDown(KeyCode.Space)){ladder.Detach();vy=0;return;}
-                ladder.Step(motor,rig,controls.z,dt);vy=speed=0;return;
+                ladder.Step(motor,rig,locomotion,controls.z,dt);
+                vy=speed=0;
+                return;
             }
         }
         bool standKey=locomotion.Low&&Input.GetKeyDown(KeyCode.Space);
@@ -224,38 +301,43 @@ public class ScoutMotion : MonoBehaviour {
         bool running=!locomotion.Low&&(Input.GetKey(KeyCode.LeftShift)||Input.GetKey(KeyCode.RightShift));
         bool jump=!standKey&&!locomotion.Low&&Input.GetKeyDown(KeyCode.Space);
         if(climb.Active||(!action.Busy&&!locomotion.Low&&climb.Request(facing*Vector3.forward,controls.z>.1f,jump,running,motor.isGrounded,dt))){
+            hands.EquipBar(false);
             climb.Step(rig,dt);speed=vy=0;return;
         }
+        if(!unlocked&&!action.Busy&&Input.GetKeyDown(KeyCode.Alpha1))hands.EquipBar(!hands.BarEquipped);
+        if(!unlocked&&Input.GetKeyDown(KeyCode.X)&&motor.isGrounded&&!action.Busy){
+            BeginHands();return;
+        }
+        bool wasGripping=action.Steering;
+        var forward=facing*Vector3.forward;
         if(Input.GetKeyDown(KeyCode.G))action.CancelCarry();
-        bool wasGripping=action.State==ScoutInteraction.Mode.Grip;
-        if(Input.GetKeyDown(KeyCode.F)&&(motor.isGrounded||action.Busy)){
-            if(action.State==ScoutInteraction.Mode.Carry)action.Prepare();
-            else if(action.Busy)action.Cycle(facing*Vector3.forward);
-            else press=Time.unscaledTime;
+        else if(!unlocked&&Input.GetKeyDown(KeyCode.F)&&(motor.isGrounded||action.Busy)){
+            if(action.GrippingDoor)action.LetGoDoor();
+            else if(action.State==ScoutInteraction.Mode.Carry)action.Prepare();
+            else if(!locomotion.Low)action.Cycle(forward);
+            if(action.Busy)hands.EquipBar(false);
         }
-        action.Aim(dt,Input.GetKey(KeyCode.F),facing*Vector3.forward);
-        if(press>=0){
-            if(!motor.isGrounded||unlocked)press=-1;
-            else if(Input.GetKey(KeyCode.F)&&Time.unscaledTime-press>=.34f){
-                press=-1;wasFirst=FirstPerson;FirstPerson=true;
-                if(locomotion.stance!=2)transform.rotation=facing;hands.Enter();inHands=true;ViewMesh();Lock(true);return;
-            }else if(!Input.GetKey(KeyCode.F)){press=-1;if(!locomotion.Low)action.Cycle(facing*Vector3.forward);}
-        }
+        action.Aim(dt,Input.GetKey(KeyCode.F),forward);
         if(!locomotion.Low&&Input.GetKeyDown(KeyCode.P)&&motor.isGrounded&&!action.Busy){
             pose.Begin();speed=vy=0;
-            if(pose.Active){Lock(false);ViewMesh();}
+            if(pose.Active){hands.EquipBar(false);Lock(false);ViewMesh();}
             return;
         }
         float rate=locomotion.stance==2?.86f:locomotion.Low?1.42f:running?6.6f:2.45f;
-        if(locomotion.stance!=2&&(action.State==ScoutInteraction.Mode.Free||action.State==ScoutInteraction.Mode.Carry)){
-            if(FirstPerson)transform.rotation=facing;
-            else if(wish.sqrMagnitude>.01f&&!action.Lifting)
+        if(locomotion.stance!=2&&!action.Steering){
+            if(action.State==ScoutInteraction.Mode.Carry){
+                bool align=FirstPerson||action.Aiming;
+                if(align||wish.sqrMagnitude>.01f)
+                    action.TurnCarry(align?facing:Quaternion.LookRotation(wish),dt);
+            }else if(FirstPerson)transform.rotation=facing;
+            else if(wish.sqrMagnitude>.01f)
                 transform.rotation=Quaternion.RotateTowards(transform.rotation,Quaternion.LookRotation(wish),680*dt);
         }
         float before=transform.eulerAngles.y;
-        float lateral=(Input.GetKey(KeyCode.E)?1:0)-(Input.GetKey(KeyCode.Q)?1:0);
-        var delta=action.Busy?action.Travel(action.State==ScoutInteraction.Mode.Grip?controls:wish,dt,lateral):wish*rate*dt;
-        if(action.State==ScoutInteraction.Mode.Grip)yaw+=Mathf.DeltaAngle(wasGripping?before:yaw,transform.eulerAngles.y);
+        float lateral=action.State==ScoutInteraction.Mode.Grip?
+            (Input.GetKey(KeyCode.E)?1:0)-(Input.GetKey(KeyCode.Q)?1:0):0;
+        var delta=action.Busy?action.Travel(action.Steering?controls:wish,dt,lateral):wish*rate*dt;
+        if(action.Steering)yaw+=Mathf.DeltaAngle(wasGripping?before:yaw,transform.eulerAngles.y);
         
         if(motor.isGrounded)vy=jump?(!action.Busy?5.2f:action.CanHop?4.25f:-2):-2;
         vy-=17*dt;
@@ -280,7 +362,14 @@ public class ScoutMotion : MonoBehaviour {
     }
     void LateUpdate(){
         var q=Quaternion.Euler(pitch,yaw,0);
-        if(hands.Active){follow.transform.SetPositionAndRotation(transform.position+Vector3.up*(locomotion.Low?locomotion.Focus*1.43f:1.55f),q);return;}
+        if(hands.Active){
+            follow.transform.SetPositionAndRotation(transform.position+Vector3.up*(locomotion.Low?locomotion.Focus*1.43f:1.55f),q);
+            // Pick through this frame's camera. A click consumed by the pack must never pick a surface.
+            if(tickHands)hands.Tick();
+        }
+        // Apply the one-handed carry pose after locomotion, in either camera mode.
+        if(hands.BarEquipped&&hands.Bar.Stage!=2)hands.Bar.Hold(pose.Rig);
+        if(hands.Active)return;
         if(FirstPerson&&!pose.Active){
             var eye=pose.parts[4].transform.TransformPoint(pose.parts[4].center);
             var origin=transform.position+Vector3.up*(eye.y-transform.position.y);
@@ -295,16 +384,18 @@ public class ScoutMotion : MonoBehaviour {
         }
     }
     void OnGUI(){
+        if(Pack.Open){Pack.Draw(action,hands.BarEquipped);return;}
         DrawBalance();
         if(!pose||pose.Active||(hands&&hands.Active))return;
         string info=ladder&&ladder.Active?"W climb   S descend   Space release":
             ladder&&!action.Busy&&ladder.Near(transform.position)?"E  Take ladder":climb.Active?"Climb   "+climb.Style+"    Esc cancel":
-            action.State==ScoutInteraction.Mode.Grip?(action.Pulling?"Pull":"Push")+"   "+action.Target+"   A/D turn   Q/E side   F lift   G release":
-            action.Lifting?"Lifting   F drop":action.Busy?"Carry   "+action.Target+"   Tap F drop   Hold F throw   G return":
+            action.Busy?action.Hint:hands.BarEquipped?"Crowbar in hand    X use    1 stow":
             locomotion.Hint;
+        if((!action.Busy&&!climb.Active&&!(ladder&&ladder.Active))||(action.OneHanded&&!action.Lifting))info+="   Tab pack";
         if(action.Status.Length>0)info=action.Status;
         if(unlocked)info="Click to resume mouse look";
-        GUI.Box(new Rect((Screen.width-490)/2,Screen.height-46,490,30),info);
+        float width=Mathf.Min(Screen.width-12,610);
+        GUI.Box(new Rect((Screen.width-width)/2,Screen.height-46,width,30),info);
         if(FirstPerson)GUI.Label(new Rect(Screen.width/2-4,Screen.height/2-10,16,20),"+");
     }
 }

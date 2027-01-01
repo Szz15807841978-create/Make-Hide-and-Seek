@@ -11,7 +11,7 @@ public sealed class ScoutLocomotion:MonoBehaviour {
     float DesiredFocus=>stance==2?.34f:stance==1?.83f:1.08f;
     float Blend=>Transition?Mathf.SmoothStep(0,1,elapsed/duration):1;
     public float Focus=>Mathf.Lerp(oldFocus,DesiredFocus,Blend);
-    public string Hint=>Time.time<blocked?"Not enough room":stance==2?"Prone   Ctrl stand":stance==1?"Crouch   Ctrl prone":"Ctrl stance   Shift run   F grip / hold hands   F4 view";
+    public string Hint=>Time.time<blocked?"Not enough room":stance==2?"Prone   Ctrl stand   X hands":stance==1?"Crouch   Ctrl prone   X hands":"F grip   X hands   Ctrl stance   Shift run   F4 view";
     CharacterController motor;
     ScoutPose pose;
     float blocked,clock,standHeight,step;
@@ -67,7 +67,24 @@ public sealed class ScoutLocomotion:MonoBehaviour {
         var travel=transform.forward*Vector3.Dot(delta,heading*Vector3.forward);
         return Fits(transform.position+travel,transform.rotation,2)?travel:Vector3.zero;
     }
-    float lastY;
+    float lastY,landingEase;
+    // Seed the ordinary pose filter with what is actually shown on the last ladder frame.
+    public void BlendLadderExit(ScoutRig rig,float amount){
+        landingEase=amount;
+        if(amount<=0)return;
+        var idle=tracks[0].keys;
+        for(int j=0;j<smooth.Length;j++){
+            smooth[j]=Quaternion.Slerp(rig[j].localRotation,idle[j],amount);
+            rig[j].localRotation=smooth[j];
+        }
+        current=0;clock=0;
+        lastY=StandingOffset(rig)*amount;
+        rig[0].position+=Vector3.up*lastY;
+    }
+    float StandingOffset(ScoutRig rig){
+        float foot=Mathf.Min(rig[13].position.y,rig[16].position.y);
+        return Mathf.Clamp(transform.position.y+.115f-foot,stance==1?-.62f:-.22f,.08f);
+    }
     public void Play(ScoutRig rig,bool airborne,bool running,float speed,float dt,float forward=1){
         elapsed+=dt;
         bool moving=speed>.05f;
@@ -80,11 +97,15 @@ public sealed class ScoutLocomotion:MonoBehaviour {
         int n=track.keys.Length/17;
         float key=rising?Mathf.Min(.59f,elapsed/duration*.8f)*(n-1):index==4?Mathf.Min(clock*n,n-1):Mathf.Repeat(clock,1)*n;
         int a=(int)key,b=(a+1)%n;
+        // Ease the sprint lean over the first few frames without delaying input or foot motion.
+        float follow=1-Mathf.Exp(-24*dt);
+        float torso=index==3?1-Mathf.Exp(-Mathf.Lerp(24,5,landingEase)*dt):follow;
+        landingEase=Mathf.Max(0,landingEase-dt/.08f);
         float amount=rising?Mathf.SmoothStep(0,1,elapsed/.19f):Blend;
         for(int j=0;j<17;j++){
             var rot=Quaternion.Slerp(track.keys[a*17+j],track.keys[b*17+j],key-a);
             if(rising)rot=Quaternion.Slerp(rot,tracks[0].keys[j],Mathf.SmoothStep(0,1,(elapsed/duration-.49f)/.44f));
-            smooth[j]=snap?rot:Quaternion.Slerp(smooth[j],rot,1-Mathf.Exp(-24*dt));
+            smooth[j]=snap?rot:Quaternion.Slerp(smooth[j],rot,j<5?torso:follow);
             rig[j].localRotation=amount>=1?smooth[j]:Quaternion.Slerp(from[j],smooth[j],amount);
         }
         if(stance==2){
@@ -98,8 +119,7 @@ public sealed class ScoutLocomotion:MonoBehaviour {
                 rig[leg].rotation=Quaternion.AngleAxis(-angle*(10-side*3),Vector3.up)*rig[leg].rotation;
             }
         }
-        float foot=Mathf.Min(rig[13].position.y,rig[16].position.y);
-        float y=Mathf.Clamp(transform.position.y+.115f-foot,stance==1?-.62f:-.22f,.08f);
+        float y=StandingOffset(rig);
         if(index>=6||Transition){
             float floor=float.PositiveInfinity;
             foreach(var box in pose.parts){

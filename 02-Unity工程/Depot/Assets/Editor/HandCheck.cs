@@ -22,6 +22,7 @@ public static class HandCheck {
         }
         var fridge=GameObject.Find("Fridge Door").GetComponent<Rigidbody>();
         Stand(-14);
+        Require(!Physics.GetIgnoreCollision(cc,fridge.GetComponent<BoxCollider>()),"hands keep body collision");
         InteractionCheck.Inspect(player,"HandLab");
         Pin(-14.22f,1.15f);Require(h.Right(0),"right first");Pin(-13.62f,1.15f);
         var skin=player.GetComponentInChildren<SkinnedMeshRenderer>();
@@ -35,11 +36,18 @@ public static class HandCheck {
         float stopped=Quaternion.Angle(fridge.rotation,Quaternion.identity);
         Debug.Log("HAND blocked "+stopped);
         Require(stopped>5&&stopped<62,"obstruction");
-        wall.SetActive(false);Sim(60);
+        wall.SetActive(false);
+        // Follow the door out of its sweep. Standing in the path now blocks it.
+        for(int k=0;k<60&&h.Count>0;k++){
+            var stand=h.Point(0)+fridge.rotation*Vector3.forward*.52f;
+            cc.Move(Vector3.ClampMagnitude(Vector3.ProjectOnPlane(stand-player.position,Vector3.up),.036f));
+            h.Pull(0,Vector2.down);Sim(1);
+        }
         float opened=Quaternion.Angle(fridge.rotation,Quaternion.identity);
         Debug.Log("HAND free "+opened);
         Require(opened>stopped+20,"opens after clearance");
-        h.Clear();Require(h.Count==0,"clear");h.Exit();Require(cc.enabled,"restore");
+        var exitAt=player.position;
+        h.Clear();Require(h.Count==0,"clear");h.Exit();Require(cc.enabled&&player.position==exitAt,"restore in place");
         var cabinet=fridge.GetComponent<HingeJoint>().connectedBody;
         var drive=player.GetComponent<ScoutInteraction>();
         var side=cabinet.rotation*Vector3.right;
@@ -122,6 +130,27 @@ public static class HandCheck {
         Require(curtain.position.y<height-.4f,"down");
         h.Exit();
         Require(cc.enabled&&player.GetComponentsInChildren<BoxCollider>().All(b=>b.enabled),"colliders restored");
+        void DoorSteps(Vector3 input,int count){
+            var rig=player.GetComponent<ScoutPose>().Rig;
+            for(int i=0;i<count;i++){
+                rig.Reset();
+                cc.Move(grip.Travel(input,.02f)+Vector3.down*.035f);
+                grip.Animate(rig,0,.02f);grip.Drive();Sim(1);
+            }
+        }
+        grip.Cycle(Vector3.back);
+        Require(grip.State==ScoutInteraction.Mode.Door,"F shutter");
+        DoorSteps(Vector3.forward,120);
+        var raised=curtain.position.y;
+        Require(raised>1.35f&&grip.GrippingDoor,"raise shutter");
+        grip.Cycle(Vector3.back);
+        Require(!grip.Busy,"second F releases shutter");
+        grip.Cycle(Vector3.back);
+        Require(grip.GrippingDoor,"re-grip high shutter");
+        DoorSteps(Vector3.back,150);
+        Require(curtain.position.y<.1f,"lower shutter");
+        grip.CancelCarry();
+        Require(!grip.Busy,"release shutter");
         var box=GameObject.CreatePrimitive(PrimitiveType.Cube);
         box.transform.localScale=Vector3.one*.75f;box.transform.position=new Vector3(-8,.375f,-13.8f);
         var loose=box.AddComponent<Rigidbody>();loose.mass=1.5f;
@@ -259,7 +288,50 @@ public static class HandCheck {
         grip.Cycle(Vector3.back);grip.Cycle(Vector3.back);
         Require(grip.State==ScoutInteraction.Mode.Carry,"sphere lift "+grip.Status);
         for(int j=0;j<60;j++){var rig=player.GetComponent<ScoutPose>().Rig;rig.Reset();grip.Animate(rig,0,.02f);Sim(1);}
-        Require(!grip.Lifting,"sphere overhead");grip.CancelCarry();
+        Require(!grip.Lifting&&grip.OneHanded&&ball.position.y<1.5f,"sphere in one hand");
+        var heldShape=ball.GetComponent<SphereCollider>();
+        Require(Physics.GetIgnoreCollision(cc,heldShape),"own ball cannot block carrier");
+        // Place a lip over the outside of the player's right shoulder and step
+        // down. Only the ball's old offset would cross it.
+        var lip=GameObject.CreatePrimitive(PrimitiveType.Cube);
+        var basePos=player.position;
+        lip.transform.position=basePos+player.right*.78f+Vector3.up*.9f;
+        lip.transform.localScale=new Vector3(1,1,2);
+        lip.SetActive(false);
+        var handRig=player.GetComponent<ScoutPose>().Rig;
+        cc.Move(Vector3.up*1.4f);handRig.Reset();grip.Animate(handRig,0,.02f);
+        lip.SetActive(true);Physics.SyncTransforms();
+        for(int i=0;i<14;i++){
+            cc.Move(Vector3.down*.1f);handRig.Reset();grip.Animate(handRig,0,.02f);
+            Physics.SyncTransforms();
+            Require(grip.OneHanded&&!grip.Lifting&&grip.Status.Length==0,"keep ball while descending");
+            Require(!Physics.ComputePenetration(heldShape,ball.position,ball.rotation,lip.GetComponent<BoxCollider>(),
+                lip.transform.position,lip.transform.rotation,out _,out _),"clear wall while descending");
+        }
+        Require(Mathf.Abs(ball.position.y-player.position.y-1.16f)<.04f,"ball follows fall");
+        Require(grip.Travel(-player.right,.02f).sqrMagnitude>0,"move away without dropping");
+        lip.SetActive(false);Object.Destroy(lip);
+        for(int i=0;i<12;i++){handRig.Reset();grip.Animate(handRig,0,.02f);}
+        grip.CancelCarry();
+        Require(!grip.Busy&&!ball.isKinematic,"return ball");
+        Require(!Physics.GetIgnoreCollision(cc,heldShape),"return restores player collision");
+        ball.position=player.position+player.right*2+Vector3.up*.21f;
+        // Keep the test isolated from the tilted test frame and its leaves.
+        var testLeaf=GameObject.CreatePrimitive(PrimitiveType.Cube);
+        testLeaf.transform.position=player.position+new Vector3(.26f,1.1f,-.85f);
+        testLeaf.GetComponent<BoxCollider>().size=new Vector3(1,2,.07f);
+        var testBody=testLeaf.AddComponent<Rigidbody>();
+        testBody.mass=9;testBody.useGravity=false;
+        var hinge=testLeaf.AddComponent<HingeJoint>();hinge.axis=Vector3.up;hinge.anchor=Vector3.right*.5f;
+        testLeaf.AddComponent<HandDoor>();Physics.SyncTransforms();
+        grip.Cycle(Vector3.back);
+        Require(grip.GrippingDoor&&!grip.OneHanded&&!grip.CanHop,"empty-handed F grip on hinge");
+        DoorSteps(Vector3.back,22);
+        Require(Quaternion.Angle(testBody.rotation,Quaternion.identity)>8&&grip.GrippingDoor,"pull hinge");
+        grip.CancelCarry();
+        Require(!grip.Busy&&!grip.GrippingDoor,"release hinge");
+        testLeaf.SetActive(false);Object.Destroy(testLeaf);
+        Debug.Log("QUICK DOOR PASS");
         Debug.Log("CONTACT PASS");
         float Kick(float speed){
             cc.enabled=false;player.position=new Vector3(-8,.03f,-11);cc.enabled=true;

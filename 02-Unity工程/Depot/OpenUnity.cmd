@@ -5,6 +5,7 @@ set "EDITOR=%UNITY_EDITOR%"
 if not defined EDITOR set "EDITOR=%ProgramFiles%\Unity\Hub\Editor\2022.3.62f3c1\Editor\Unity.exe"
 if not exist "%EDITOR%" set "EDITOR=%ProgramFiles%\Unity China\Hub\Editor\2022.3.62f3c1\Editor\Unity.exe"
 if not exist "%EDITOR%" for %%D in (C D E F G) do if exist "%%D:\2022.3.62f3c1\Editor\Unity.exe" set "EDITOR=%%D:\2022.3.62f3c1\Editor\Unity.exe"
+if not exist "%EDITOR%" for %%D in (C D E F G) do if exist "%%D:\Program Files\Unity\2022.3.62f3c1\Editor\Unity.exe" set "EDITOR=%%D:\Program Files\Unity\2022.3.62f3c1\Editor\Unity.exe"
 if not exist "%EDITOR%" (
  echo Set UNITY_EDITOR to the full path of Unity.exe or use Unity Hub.
  exit /b 1

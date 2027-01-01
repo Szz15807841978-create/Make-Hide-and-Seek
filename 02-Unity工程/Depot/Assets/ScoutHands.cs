@@ -1,15 +1,15 @@
 using UnityEngine;
-using System.Collections.Generic;
 
 public sealed class ScoutHands : MonoBehaviour {
     public bool Active {get;private set;}
+    public bool BarEquipped {get;private set;}
+    public ScoutPryBar Bar {get;private set;}
     public int Count {get;private set;}
     public float range=1.45f;
     readonly Collider[] surfaces=new Collider[2];
     readonly Vector3[] local=new Vector3[2],normal=new Vector3[2],rest=new Vector3[2];
     readonly int[] arms={5,8};
     readonly bool[] touching=new bool[2];
-    readonly List<Collider> ignored=new List<Collider>();
     ScoutMotion motion;
     ScoutLocomotion locomotion;
     readonly Vector3[] elbowRest=new Vector3[2];
@@ -17,7 +17,7 @@ public sealed class ScoutHands : MonoBehaviour {
     ScoutPose pose;
     Camera view;
     int held=-1;
-    Vector2 origin;
+    Vector2 drag;
     Vector3 load,recoil;
     float vy,phase,walking;
     public bool Right(int i)=>arms[i]==5;
@@ -26,22 +26,24 @@ public sealed class ScoutHands : MonoBehaviour {
     void Awake(){
         locomotion=GetComponent<ScoutLocomotion>();motor=GetComponent<CharacterController>();pose=GetComponent<ScoutPose>();
         motion=GetComponent<ScoutMotion>();view=motion.follow;
+        Bar=new ScoutPryBar(transform,view);
     }
     public void Enter(){
         if(Active)return;
         pose.Rig.Reset();
         for(int i=0;i<2;i++)elbowRest[i]=pose.Rig[6+i*3].localPosition;
         for(int i=0;i<2;i++)rest[i]=pose.Rig[7+i*3].localPosition;
-        // Keep world and floor collisions. Only moving leaves pass through us.
-        foreach(var d in FindObjectsOfType<HandDoor>())
-            foreach(var c in d.GetComponentsInChildren<Collider>())
-                if(c.enabled&&!Physics.GetIgnoreCollision(motor,c)){
-                    Physics.IgnoreCollision(motor,c,true);ignored.Add(c);
-                }
         Active=true;vy=phase=walking=0;Clear();
     }
-    public void Stop(){held=-1;load=recoil=Vector3.zero;}
+    public void EquipBar(bool equip){
+        if(BarEquipped==equip)return;
+        if(Active)Clear();
+        else Bar.Clear();
+        BarEquipped=equip;
+    }
+    public void Stop(){held=-1;drag=Vector2.zero;load=recoil=Vector3.zero;Bar.Stop();}
     public void Clear(){
+        Bar.Clear();
         Count=0;Stop();
         for(int i=0;i<2;i++){
             surfaces[i]=null;touching[i]=false;
@@ -49,28 +51,13 @@ public sealed class ScoutHands : MonoBehaviour {
         }
         pose.Rig.Reset();
     }
-    bool Free(Vector3 p){
-        float r=motor.radius-.003f;
-        foreach(var c in Physics.OverlapCapsule(p+Vector3.up*(r+.02f),p+Vector3.up*(motor.height-r),r,~0,QueryTriggerInteraction.Ignore))
-            if(!c.transform.IsChildOf(transform))return false;
-        return true;
-    }
     public void Exit(){
         if(!Active)return;
-        Clear();Active=false;Physics.SyncTransforms();
-        var here=transform.position;
-        if(!Free(here)){
-            bool done=false;
-            for(int ring=1;ring<=24&&!done;ring++)for(int j=0;j<16;j++){
-                Vector3 p=here+Quaternion.Euler(0,j*22.5f,0)*(-transform.forward*ring*.085f);
-                if(!Free(p)||!Physics.Raycast(p+Vector3.up*.1f,Vector3.down,.35f,~0,QueryTriggerInteraction.Ignore))continue;
-                transform.position=p;done=true;break;
-            }
-        }
-        foreach(var c in ignored)if(c)Physics.IgnoreCollision(motor,c,false);
-        ignored.Clear();
+        Clear();Active=false;
     }
-    void OnDisable(){Exit();}
+    void OnDisable(){Exit();EquipBar(false);}
+    void OnDestroy(){Bar?.Dispose();}
+    void OnApplicationFocus(bool focused){if(!focused&&Active)Stop();}
     float Cost(int i,int arm){
         var delta=Point(i)-pose.Rig[arm].position;
         return delta.sqrMagnitude;
@@ -81,7 +68,7 @@ public sealed class ScoutHands : MonoBehaviour {
         arms[0]=a<=b?5:8;arms[1]=13-arms[0];
     }
     public bool Pin(Ray ray){
-        if(!Active||Count>=2)return false;
+        if(!Active||BarEquipped||Count>=2)return false;
         RaycastHit hit=default;
         foreach(var candidate in Physics.RaycastAll(ray,range+.3f,~0,QueryTriggerInteraction.Ignore))
             if(!candidate.transform.IsChildOf(transform)&&(!hit.collider||candidate.distance<hit.distance))hit=candidate;
@@ -140,8 +127,9 @@ public sealed class ScoutHands : MonoBehaviour {
 
     }
     public void ForceStep(){
-        if(!Active)return;
+        if(!Active||motion.Pack.Open)return;
         motion.FollowSupport();
+        if(BarEquipped){Bar.Step();return;}
         if(!CheckContact()||held<0)return;
         int support=1-held;
         var body=surfaces[held].attachedRigidbody;
@@ -191,21 +179,42 @@ public sealed class ScoutHands : MonoBehaviour {
         }
         CheckContact();
     }
-    public void Tick(bool looking){
-        if(Input.GetKeyDown(KeyCode.G)){Clear();return;}
-        if(looking){Stop();Pose();return;}
-        Vector2 mouse=Input.mousePosition;
-        if(Input.GetMouseButtonDown(0)){
-                float best=30;
-                for(int i=0;i<Count;i++){
-                    var p=view.WorldToScreenPoint(Point(i));
-                    float d=Vector2.Distance(p,mouse);
-                    if(p.z>0&&d<best){held=i;origin=mouse;best=d;}
-                }
-                if(held<0&&Count<2)Pin(view.ScreenPointToRay(mouse));
+    public Ray AimRay=>view.ViewportPointToRay(new Vector3(.5f,.5f,0));
+    int AimedHand(){
+        int closest=-1;
+        float best=30;
+        var center=view.pixelRect.center;
+        for(int i=0;i<Count;i++){
+            if(!surfaces[i])continue;
+            var p=view.WorldToScreenPoint(Point(i));
+            float d=Vector2.Distance(p,center);
+            if(p.z>0&&d<best){closest=i;best=d;}
         }
-        if(!Input.GetMouseButton(0))Stop();
-        if(held>=0)Pull(held,(mouse-origin)/Mathf.Max(65,Screen.height*.17f),Input.GetMouseButton(1));
+        return closest;
+    }
+    // Mouse axes report relative motion even when the cursor is locked.
+    // Clamp accumulated travel so reversing the mouse immediately reduces effort.
+    public static Vector2 HandDrag(Vector2 current,Vector2 delta)=>Vector2.ClampMagnitude(current+delta/18f,1);
+    public void Tick(){
+        if(!Application.isFocused){Stop();return;}
+        if(Input.GetKeyDown(KeyCode.Alpha1)){EquipBar(!BarEquipped);return;}
+        if(Input.GetKeyDown(KeyCode.G)){Clear();return;}
+        bool down=Input.GetMouseButtonDown(0),pressed=Input.GetMouseButton(0);
+        var delta=new Vector2(Input.GetAxisRaw("Mouse X"),Input.GetAxisRaw("Mouse Y"));
+        if(BarEquipped){
+            Bar.Tick(AimRay,down,pressed,delta.y);
+        }else{
+            if(down){
+                Stop();
+                held=AimedHand();
+                if(held<0&&Count<2&&Pin(AimRay))held=Count-1;
+            }
+            if(!pressed)Stop();
+            else if(!down&&held>=0){
+                drag=HandDrag(drag,delta);
+                Pull(held,drag,Input.GetMouseButton(1));
+            }
+        }
         Pose();
     }
     public void Pose(){
@@ -215,6 +224,7 @@ public sealed class ScoutHands : MonoBehaviour {
             rig[6+3*i].localPosition=elbowRest[i];rig[7+3*i].localPosition=rest[i];
         }
         if(locomotion.Low)locomotion.Play(rig,false,false,walking,0,Vector3.Dot(motor.velocity,transform.forward));
+        if(BarEquipped&&Bar.Stage==2){Bar.Pose(rig);return;}
         if(Count==0){if(!locomotion.Low)rig.WalkGrip(.025f,phase,walking,0,0,0);return;}
         var center=Count==1?Point(0):(Point(0)+Point(1))*.5f;
         float bend=Mathf.Clamp(1.28f-(center.y-transform.position.y),0,.43f);
@@ -238,18 +248,40 @@ public sealed class ScoutHands : MonoBehaviour {
                 Vector3.Dot(point-transform.position,transform.forward)>-.05f;
         }
     }
-    void OnGUI(){
-        if(!Active)return;
+    void DrawCrosshair(bool ready){
+        var center=view.pixelRect.center;
+        float x=Mathf.Round(center.x),y=Mathf.Round(Screen.height-center.y);
         var old=GUI.color;
+        for(int border=1;border>=0;border--){
+            GUI.color=border==1?new Color(0,0,0,.8f):ready?new Color(.32f,1,.52f):Color.white;
+            float half=1+border,len=5+border*2;
+            for(int side=-1;side<=1;side+=2){
+                float offset=(side<0?-9:4)-border;
+                GUI.DrawTexture(new Rect(x+offset,y-half,len,half*2),Texture2D.whiteTexture);
+                GUI.DrawTexture(new Rect(x-half,y+offset,half*2,len),Texture2D.whiteTexture);
+            }
+        }
+        GUI.color=old;
+    }
+    void OnGUI(){
+        if(!Active||motion.Pack.Open)return;
+        if(BarEquipped){Bar.Draw();DrawCrosshair(Bar.AimReady);return;}
+        var old=GUI.color;
+        int aimed=held>=0?held:AimedHand();
         for(int i=0;i<Count;i++){
             if(!surfaces[i])continue;
             var p=view.WorldToScreenPoint(Point(i));if(p.z<=0)continue;
-            GUI.color=i==held?Color.green:Right(i)?Color.cyan:Color.yellow;
-            GUI.Box(new Rect(p.x-18,Screen.height-p.y-15,36,30),(i+1)+(Right(i)?"R":"L"));
+            GUI.color=i==aimed?Color.green:Right(i)?Color.cyan:Color.yellow;
+            GUI.DrawTexture(new Rect(p.x-2,Screen.height-p.y-2,4,4),Texture2D.whiteTexture);
+            GUI.Box(new Rect(p.x-18,Screen.height-p.y-35,36,23),(i+1)+(Right(i)?"R":"L"));
         }
         GUI.color=old;
+        DrawCrosshair(aimed>=0);
         GUI.Box(new Rect(Screen.width/2-295,Screen.height-58,590,45),
-            (Count>0?"Drag marker   RMB + drag: depth   "+(Count==1?"Click elsewhere: second hand":"Two hands"):"Click a surface to reach")+
-            "\nWASD move    Ctrl stance    Hold F look    G clear    Esc exit");
+            (held>=0?"Drag to apply force    RMB changes depth    Release to look":
+             Count==0?"Aim at a surface    Click to pin    Hold LMB and drag to apply force":
+             Count==1?"Aim at the contact to drag, or click another surface for the second hand":
+             "Aim at either contact and hold LMB to drag")+
+            "\nMouse look    1 crowbar    Tab pack    Ctrl stance    G clear    X / Esc exit");
     }
 }
